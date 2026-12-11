@@ -85,11 +85,30 @@ export function quickOpen<T>(title: string, placeholder: string, items: T[],
       '<p>No matching files.</p>'
   }
   const filter = () => {
-    const query = input.value.toLocaleLowerCase().trim().split(/\s+/)
-    filtered = items.filter(item => query.every(term => `${label(item)} ${detail(item)}`.toLocaleLowerCase().includes(term))).slice(0, 100)
+    const terms = input.value.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean)
+    const score = (text: string, term: string) => {
+      const exact = text.indexOf(term)
+      if (exact >= 0) return 80 - Math.min(exact, 60) + (text === term ? 60 : 0)
+      let at = 0, first = -1, last = -1
+      for (const letter of term) {
+        const match = text.indexOf(letter, at)
+        if (match < 0) return -1
+        if (first < 0) first = match
+        last = match
+        at = match + 1
+      }
+      return Math.max(1, 21 - (last - first - term.length + 1) - first)
+    }
+    const scored = items.map(item => {
+      const title = label(item).toLocaleLowerCase(), subtitle = detail(item).toLocaleLowerCase()
+      const ranks = terms.map(term => Math.max(score(title, term), score(subtitle, term) - 14))
+      return { item, score: ranks.some(rank => rank < 0) ? -1 : ranks.reduce((sum, rank) => sum + rank, 0) }
+    })
+    filtered = scored.filter(item => item.score >= 0).sort((a, b) => b.score - a.score).slice(0, 100).map(row => row.item)
     selected = 0
     draw()
   }
+
   const choose = (index: number) => {
     const item = filtered[index]
     if (item === undefined) return

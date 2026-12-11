@@ -1,14 +1,16 @@
-import { Compartment, EditorSelection, EditorState, Prec, Transaction, type Text } from '@codemirror/state'
+import { Compartment, EditorSelection, EditorState, Prec, Text, Transaction } from '@codemirror/state'
 import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars,
-  keymap, lineNumbers, rectangularSelection } from '@codemirror/view'
+  hoverTooltip, keymap, lineNumbers, rectangularSelection } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentLess, indentMore, insertTab, redo, toggleComment, undo } from '@codemirror/commands'
 import { HighlightStyle, StreamLanguage, bracketMatching, foldGutter, foldKeymap, foldService, indentUnit, syntaxHighlighting } from '@codemirror/language'
-import { acceptCompletion, autocompletion, nextSnippetField, prevSnippetField, closeBrackets, closeBracketsKeymap, completionKeymap, snippetCompletion,
+import { acceptCompletion, autocompletion, nextSnippetField, prevSnippetField, closeBrackets, closeBracketsKeymap, completionKeymap, snippet, snippetCompletion,
   type CompletionContext } from '@codemirror/autocomplete'
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search'
 import { forceLinting, lintGutter, lintKeymap, linter, type Diagnostic } from '@codemirror/lint'
 import { stex } from '@codemirror/legacy-modes/mode/stex'
 import { tags } from '@lezer/highlight'
+import { alignBlock, mathContext } from './authoring'
+import type { Span } from './manuscript'
 import type NSpell from 'nspell'
 import type { BuildIssue } from './api'
 import { codeOnly, commands, environments, packages, proseText, structure, symbols, syntaxIssues, targetPath,
@@ -21,6 +23,8 @@ export interface EditorEvents {
   navigate: (path: string, line?: number) => void
   paths: () => string[]
   issues: () => BuildIssue[]
+  inspect?: (path: string, text: string, position: number) => { span: Span; dom: HTMLElement } | undefined
+  paste?: (path: string, data: DataTransfer, range: Span) => boolean
 }
 
 const tex = StreamLanguage.define({ ...stex, languageData: { ...stex.languageData, commentTokens: { line: '%' } } })
@@ -100,6 +104,8 @@ const latexFolds = foldService.of((state, from, to) => {
 
 const words = (text: string) => text.match(/\b[A-Za-z]+(?:['’][A-Za-z]+)?\b/g) || []
 
+function editorText(value: string) { return Text.of(value.split(/\r\n?|\n/)) }
+
 export class SourceEditor {
   private view?: EditorView
   private path = ''
@@ -107,6 +113,8 @@ export class SourceEditor {
   private scroll = new Map<string, number>()
   private configuration = new Compartment()
   private language = new Compartment()
+  private editable = new Compartment()
+  private locked = false
   private suggestions = new Compartment()
   private indexed = new Map<string, ReturnType<typeof structure>>()
   private dictionary?: NSpell
@@ -269,6 +277,7 @@ export class SourceEditor {
         EditorState.tabSize.of(2),
         indentUnit.of('  '),
         this.configuration.of(preferenceExtensions(this.prefs)),
+        this.editable.of([EditorView.editable.of(!this.locked), EditorState.readOnly.of(this.locked)]),
         this.language.of(isTex(path) ? tex : /\.bib$/i.test(path) ? bib : []),
         this.suggestions.of(autocompletion({ override: [this.complete], activateOnTyping: this.prefs.completion })),
         syntaxHighlighting(colors), history(), bracketMatching(), closeBrackets(), highlightActiveLine(),
@@ -284,7 +293,49 @@ export class SourceEditor {
         ])),
         keymap.of([...closeBracketsKeymap, ...completionKeymap, ...searchKeymap, ...historyKeymap, ...lintKeymap, ...foldKeymap, ...defaultKeymap]),
         EditorView.contentAttributes.of({ 'aria-label': 'LaTeX source editor', spellcheck: 'false' }),
+        hoverTooltip((view, position) => {
+          if (!isTex(this.path) && !/\.bib$/i.test(this.path)) return null
+          const tooltip = this.events.inspect?.(this.path, view.state.doc.toString(), position)
+          return tooltip ? { pos: tooltip.span.from, end: tooltip.span.to, above: true,
+            create: () => ({ dom: tooltip.dom }) } : null
+        }, { hoverTime: 360, hideOnChange: true }),
+        EditorView.inputHandler.of((view, from, to, insertion) => {
+          if (!isTex(this.path) || !view.state.selection.main.empty || view.state.selection.ranges.length > 1 || from !== to) return false
+          const source = view.state.doc.toString()
+          if (insertion === '/' && source[from - 1] === '/' && mathContext(source, from - 1)) {
+            snippet('\\frac{${1:\\square}}{${2:\\square}}${0}')(view, null, from - 1, to)
+            return true
+          }
+          if (/^\d$/.test(insertion) && mathContext(source, from)) {
+            const previous = source.slice(Math.max(0, from - 26), from)
+            const existing = previous.match(/(?<![a-zA-Z])([a-zA-Z])_(?:\{(\d+)\}|(\d))$/)
+            if (existing) {
+              view.dispatch({ changes: { from: from - existing[0].length + 1, to, insert: `_{${existing[2] || existing[3]}${insertion}}` },
+                userEvent: 'input.type' })
+              return true
+            }
+            if (/(?<![a-zA-Z\\])[a-zA-Z]$/.test(previous)) {
+              view.dispatch({ changes: { from, to, insert: '_' + insertion }, selection: { anchor: from + 2 }, userEvent: 'input.type' })
+              return true
+            }
+          }
+          if (insertion === '&') {
+            const candidate = source.slice(0, from) + insertion + source.slice(to)
+            const aligned = alignBlock(candidate, from + 1)
+            if (aligned) {
+              view.dispatch({ changes: { from: aligned.span.from, to: aligned.span.to - 1, insert: aligned.text },
+                selection: { anchor: aligned.cursor }, userEvent: 'input.type' })
+              return true
+            }
+          }
+          return false
+        }),
         EditorView.domEventHandlers({
+          paste: (event, view) => {
+            if (!event.clipboardData || !isTex(this.path)) return false
+            const range = view.state.selection.main
+            return this.events.paste?.(this.path, event.clipboardData, { from: range.from, to: range.to }) ?? false
+          },
           mousedown: (event, view) => {
             if (!event.ctrlKey && !event.metaKey) return false
             const position = view.posAtCoords({ x: event.clientX, y: event.clientY })
@@ -309,9 +360,15 @@ export class SourceEditor {
     this.loadDictionary()
     this.view?.dispatch({ effects: [
       this.configuration.reconfigure(preferenceExtensions(prefs)),
+      this.editable.reconfigure([EditorView.editable.of(!this.locked), EditorState.readOnly.of(this.locked)]),
       this.suggestions.reconfigure(autocompletion({ override: [this.complete], activateOnTyping: prefs.completion })),
     ] })
     this.refreshIssues()
+  }
+
+  setLocked(locked: boolean) {
+    this.locked = locked
+    this.view?.dispatch({ effects: this.editable.reconfigure([EditorView.editable.of(!locked), EditorState.readOnly.of(locked)]) })
   }
 
   refreshIssues() { if (this.view) forceLinting(this.view) }
@@ -345,7 +402,7 @@ export class SourceEditor {
 
   replace(text: string, addToHistory = true) {
     if (!this.view) return
-    this.view.dispatch({ changes: { from: 0, to: this.view.state.doc.length, insert: text },
+    this.view.dispatch({ changes: { from: 0, to: this.view.state.doc.length, insert: editorText(text) },
       annotations: Transaction.addToHistory.of(addToHistory) })
   }
 
@@ -353,7 +410,7 @@ export class SourceEditor {
     if (!this.view) return false
     const state = this.view.state
     this.view.dispatch(state.changeByRange(range => ({
-      changes: { from: range.from, to: range.to, insert: before + state.sliceDoc(range.from, range.to) + after },
+      changes: { from: range.from, to: range.to, insert: editorText(before + state.doc.sliceString(range.from, range.to) + after) },
       range: EditorSelection.range(range.from + before.length, range.to + before.length),
     })))
     this.focus()
@@ -362,7 +419,15 @@ export class SourceEditor {
 
   insert(text: string) {
     if (!this.view) return
-    this.view.dispatch(this.view.state.replaceSelection(text))
+    this.view.dispatch(this.view.state.replaceSelection(editorText(text)))
+    this.focus()
+  }
+
+  edit(span: Span, value: string) {
+    if (!this.view) return
+    const insert = editorText(value)
+    this.view.dispatch({ changes: { ...span, insert }, selection: { anchor: span.from + insert.length },
+      scrollIntoView: true, userEvent: 'input' })
     this.focus()
   }
 

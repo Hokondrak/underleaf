@@ -8,12 +8,12 @@ CodeMirror, ProseMirror, and PDF.js.
 
 ## Install
 
-On Debian or Ubuntu, install the `Underleaf_0.1.0_amd64.deb` package and TeX Live.
+On Debian or Ubuntu, install the `Underleaf_0.2.0_amd64.deb` package and TeX Live.
 These packages cover the included examples and the three available compilers.
 
 ```sh
 sudo apt install latexmk texlive-latex-extra texlive-fonts-recommended texlive-xetex texlive-luatex biber
-sudo apt install ./Underleaf_0.1.0_amd64.deb
+sudo apt install ./Underleaf_0.2.0_amd64.deb
 ```
 
 Open **Underleaf** from the app launcher, or run `underleaf`. It opens the
@@ -46,6 +46,55 @@ ZIP templates use automatic main-document detection.
 
 **Ctrl+P** opens a file, **Ctrl+Enter** compiles, and **Ctrl+Shift+F** searches
 the project. The question-mark button lists the other shortcuts.
+
+## Manuscript tools
+
+- **Quick open** searches files, section headings, labels, BibTeX keys, and
+  macros by fuzzy name. **F2** renames a symbol across source and bibliography
+  files and saves a checkpoint first. Drag an outline heading among its
+  siblings to move its source block, including subsections.
+- **Manuscript** shows page and word targets, the largest section, a project
+  task list, first uses of math symbols, and checks for references, graphics,
+  bibliography fields, acronyms, and selected style conventions. Package
+  and style checks use source patterns and flag candidates for review.
+- Hover citation keys for metadata and an **Open local PDF** button. Configure
+  a bibliography folder in **Settings**, and name PDFs after their citation keys
+  or use a BibTeX `file` field. Reference hovers crop the last compiled PDF.
+  Math hovers compile with the project preamble, and macro hovers show the
+  definition and a substitution of the supplied arguments.
+- **Writing tools** opens the scratchpad, TikZ preview, and smart paste. Use
+  the table button inside a plain `tabular` to edit its grid. Paste Excel
+  cells, CSV, Word HTML, MathML, or a screenshot in source mode. A screenshot
+  is saved under `figures/` and inserted as a figure. In math, type `//`
+  for a fraction with Tab stops or `x1` for `x_1`. Typing `&` aligns
+  supported blocks.
+- **PDF tools** toggles red overfull outlines and float-to-first-reference
+  arrows. Select text and use **Copy LaTeX source** in the PDF context menu
+  or press **Ctrl+Shift+C**. SyncTeX can resolve to a whole source line when
+  the engine supplies no column information.
+- **TikZ preview** typesets a single diagram and caches it against the preamble,
+  source, and input-file metadata. Click a named node to select its code.
+  Drag nodes with literal Cartesian coordinates in diagrams without coordinate
+  transforms and choose **Apply source** to save. The cache is for the isolated
+  preview. The full document still follows its TeX engine's normal TikZ behavior.
+- Configure a figure script from a graphic's file menu. **Regenerate** runs
+  the assigned script with the configured arguments from the project folder.
+  Underleaf watches files on disk and refreshes the PDF when a figure changes.
+- The **Compile** menu offers final, draft, parallel draft and final, and
+  focused builds. The focused build uses `\includeonly` for the chapter under
+  the cursor or the parent chapter of an open child file. Compile the whole
+  document once to populate the auxiliary files for cross-references.
+- Install **ChkTeX** for TeX linting. For local grammar checks, configure an
+  extracted **LanguageTool** installation in Settings. Underleaf starts its
+  loopback server on demand, or connects to an already-running local server
+  on port 8081. LanguageTool requires Java and the LanguageTool distribution.
+  [Local LanguageTool setup](https://dev.languagetool.org/http-server)
+- **Compile with snapshots** uses Tenkana on PATH on supported Linux systems.
+  Underleaf mirrors project inputs into its build cache to keep generated
+  files out of the source folder. The engine can resume from the preamble or
+  a later checkpoint. The safe checkpoint may be earlier than the edited page.
+  [Tenkana documentation](https://ctan.org/pkg/tenkana)
+
 
 ## Local behavior and scope
 

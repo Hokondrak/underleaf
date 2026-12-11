@@ -4,14 +4,16 @@ import '@fontsource/inter/latin-600.css'
 import '@fontsource/inter/latin-700.css'
 import '@fontsource/jetbrains-mono/latin-400.css'
 import './styles.css'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { diffLines } from 'diff'
 import { api, basename, dirname, errorText, escapeHtml as esc, stem,
-  type Build, type Entry, type IndexedFile, type Project, type Settings, type Snapshot, type Template } from './api'
+  type Build, type BuildOptions, type Entry, type IndexedFile, type Project, type Settings, type Snapshot, type Template } from './api'
 import { confirm, dialog, field, form, quickOpen, select, toast, toggle } from './dialogs'
 import { SourceEditor, type EditorPreferences } from './editor'
 import { icon } from './icons'
-import { structure, symbols } from './latex'
+import { symbols } from './latex'
+import { ManuscriptTools, reorderSections } from './manuscript-tools'
 import { PdfViewer } from './pdf'
 import { VisualEditor } from './visual'
 import { changes, gather, type Criteria, type Match } from './search'
@@ -19,7 +21,7 @@ import { $, actionButton, button, Popover, shortcut, workspace, type MenuRow } f
 
 type Mode = 'source' | 'visual'
 type Layout = 'split' | 'source' | 'pdf'
-type Panel = 'files' | 'project-search' | 'history'
+type Panel = 'files' | 'project-search' | 'history' | 'manuscript'
 type Dock = 'issues' | 'raw-log' | 'outputs'
 interface Preferences extends EditorPreferences { dark: boolean; font: number; sidebar: number; split: number; outline: boolean }
 interface Buffer { text: string; saved: string; revision: string }
@@ -60,6 +62,7 @@ class Underleaf {
   private dock: Dock = 'issues'
   private buildStatus = 'Ready'
   private saving?: Promise<void>
+  private applyingEdits = false
   private pendingSave = 0
   private pendingCompile = 0
   private pendingHistory = 0
@@ -69,6 +72,10 @@ class Underleaf {
   private searchRequest = 0
   private refreshBusy = false
   private indexing = false
+  private watchTimer = 0
+  private lintTimer = 0
+  private pendingFigureBuild = false
+  private draggedSection?: { path: string; index: number }
   private currentAsset?: string
   private conflicts = new Set<string>()
   private snapshots: Snapshot[] = []
@@ -76,12 +83,14 @@ class Underleaf {
   private criteria: Criteria = { query: '', caseSensitive: false, wholeWord: false, regex: false }
 
   private menu = new Popover()
-  private editor = new SourceEditor(node('source-editor'), prefs, {
+  private editor: SourceEditor = new SourceEditor(node('source-editor'), prefs, {
     changed: (path, text) => this.onChange(path, text),
     selection: () => this.updateStatus(),
     navigate: (path, line) => this.run(() => this.openFile(path, line)),
     paths: () => this.project?.files.filter(file => file.kind !== 'dir').map(file => file.path) || [],
     issues: () => this.build?.diagnostics || [],
+    inspect: (path, text, position) => this.manuscript.tooltip(path, text, position),
+    paste: (path, data, selection) => this.manuscript.paste(path, data, selection),
   })
   private visual = new VisualEditor(node('visual-editor'), text => this.editor.replace(text), line => {
     this.setMode('source'); this.editor.go(line)
@@ -90,6 +99,15 @@ class Underleaf {
     (page, total, scale) => this.updatePdf(page, total, scale),
     (page, x, y) => this.run(() => this.backward(page, x, y)),
     message => toast(message, true))
+
+  private manuscript: ManuscriptTools = new ManuscriptTools({
+    project: () => this.project, preview: () => this.preview, editor: this.editor, pdf: this.pdf,
+    open: (path, line, column, length) => this.openFile(path, line, column, length),
+    sources: () => this.sources(), apply: (files, label) => this.applyEdits(files, label),
+    settings: change => this.changeSettings(change), refresh: () => this.refreshFiles(),
+    rebuild: () => { this.dirtyBuild = true; this.scheduleBuild(true) },
+    focusSource: () => this.setMode('source'),
+  })
 
   async start() {
     this.applyPreferences()
@@ -101,7 +119,7 @@ class Underleaf {
       node('editor-empty').querySelector('p')!.textContent = 'Open a local project to get started'
       toast(errorText(error), true)
     }
-    window.setInterval(() => { if (!document.hidden) this.run(() => this.refreshExternal()) }, 3200)
+    window.setInterval(() => { if (!document.hidden) this.run(() => this.refreshExternal()) }, 6000)
   }
 
   private run(task: () => Promise<unknown> | unknown) {
@@ -120,6 +138,46 @@ class Underleaf {
       event.preventDefault()
       this.fileMenu(row.dataset.path, row, { x: event.clientX, y: event.clientY })
     })
+    const outline = node('outline')
+    const section = (event: Event) => (event.target as Element).closest<HTMLElement>('[data-section]')
+    outline.addEventListener('dragstart', event => {
+      const row = section(event)
+      if (!row || !event.dataTransfer) return
+      this.draggedSection = { path: this.active, index: Number(row.dataset.section) }
+      event.dataTransfer.setData('application/x-underleaf-section', row.dataset.section!)
+      event.dataTransfer.effectAllowed = 'move'
+    })
+    outline.addEventListener('dragover', event => {
+      if (!this.draggedSection || !section(event)) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    })
+    outline.addEventListener('drop', event => {
+      const row = section(event), dragged = this.draggedSection
+      this.draggedSection = undefined
+      if (!row || dragged?.path !== this.active) return
+      event.preventDefault()
+      this.moveSection(dragged.index, Number(row.dataset.section))
+    })
+    outline.addEventListener('dragend', () => { this.draggedSection = undefined })
+    outline.addEventListener('keydown', event => {
+      const row = section(event)
+      if (!row || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return
+      event.preventDefault()
+      const index = Number(row.dataset.section)
+      this.moveSection(index, index + (event.key === 'ArrowUp' ? -1 : 1))
+    })
+    node('pdf-scroll').addEventListener('contextmenu', event => {
+      if (!this.pdf.selection()) return
+      event.preventDefault()
+      this.menu.open(node('pdf-scroll'), [{ label: 'Copy LaTeX source', icon: 'clipboard',
+        action: () => this.run(() => this.manuscript.copySource()) }], { x: event.clientX, y: event.clientY })
+    })
+    this.run(() => listen<string>('project-files-changed', event => {
+      if (event.payload !== this.project?.id) return
+      clearTimeout(this.watchTimer)
+      this.watchTimer = window.setTimeout(() => this.run(() => this.refreshExternal()), 170)
+    }))
     input('project-query').addEventListener('input', () => this.scheduleSearch())
     input('pdf-page').addEventListener('keydown', event => {
       if (event.key === 'Enter') { this.pdf.go(Number(input('pdf-page').value)); input('pdf-page').blur() }
@@ -202,6 +260,8 @@ class Underleaf {
     if (mod && event.shiftKey && key === 'l') action = 'go-line'
     if (mod && event.altKey && key === 'j') action = 'sync-forward'
     if (mod && event.shiftKey && key === 'h') action = 'history'
+    if (mod && event.shiftKey && key === 'c' && this.pdf.selection()) action = 'copy-source'
+    if (event.key === 'F2' && node('source-editor').contains(event.target as Node)) action = 'rename-symbol'
     if (mod && key === 'w') action = 'close-current'
     if (mod && key === ',' && !event.shiftKey) action = 'settings'
     if (mod && !event.shiftKey && key === 'f' && !node('source-editor').contains(event.target as Node))
@@ -217,12 +277,17 @@ class Underleaf {
     clearTimeout(this.pendingSave)
     clearTimeout(this.pendingCompile)
     clearTimeout(this.pendingHistory)
+    clearTimeout(this.watchTimer)
+    clearTimeout(this.lintTimer)
+    this.pendingFigureBuild = false
     this.openRequest++
     this.searchRequest++
     this.visual.close()
     this.editor.reset()
     this.pdf.clear()
     this.project = project
+    this.manuscript.reset()
+    this.run(() => api.watch(project.id))
     this.active = ''
     this.tabs = []
     this.buffers.clear()
@@ -450,6 +515,8 @@ class Underleaf {
     this.renderOutline()
     this.updateStatus()
     this.updateTools()
+    clearTimeout(this.lintTimer)
+    this.lintTimer = window.setTimeout(() => this.run(() => this.manuscript.lint()), 700)
   }
 
   private showEmpty() {
@@ -487,6 +554,11 @@ class Underleaf {
       image.alt = basename(file.path)
       image.src = this.currentAsset
       container.replaceChildren(image)
+      const tools = document.createElement('div')
+      tools.className = 'asset-tools'
+      tools.innerHTML = `<button type="button" class="secondary" data-action="regenerate-figure" data-path="${esc(file.path)}"
+        title="Run the figure script">${icon('refresh-cw', 14)} Regenerate</button>`
+      container.append(tools)
     })
   }
 
@@ -507,6 +579,9 @@ class Underleaf {
     const buffer = this.buffers.get(path)
     if (!buffer || buffer.text === text) return
     buffer.text = text
+    this.manuscript.changed(path, text)
+    clearTimeout(this.lintTimer)
+    this.lintTimer = window.setTimeout(() => this.run(() => this.manuscript.lint()), 1150)
     this.dirtyBuild = true
     clearTimeout(this.pendingSave)
     this.pendingSave = window.setTimeout(() => this.run(() => this.flush()), 420)
@@ -600,7 +675,9 @@ class Underleaf {
     try {
       const index = await api.index(project.id)
       if (this.project !== project) return
-      this.editor.setIndex(index.files.map(file => ({ ...file, text: this.buffers.get(file.path)?.text ?? file.text })))
+      const sources = index.files.map(file => ({ ...file, text: this.buffers.get(file.path)?.text ?? file.text }))
+      this.editor.setIndex(sources)
+      this.manuscript.update(sources)
     } finally {
       this.indexing = false
       if (this.project && this.project !== project) this.run(() => this.refreshIndex())
@@ -614,6 +691,11 @@ class Underleaf {
     try {
       const files = await api.list(project.id)
       if (this.project !== project) return
+      const earlier = new Map(project.files.map(file => [file.path, file]))
+      const isGraphic = (file: Entry) => file.kind === 'asset' && /\.(?:pdf|png|jpe?g|svg|eps|webp)$/i.test(file.path)
+      const figureChanged = files.some(file => isGraphic(file) &&
+        (earlier.get(file.path)?.modified !== file.modified || earlier.get(file.path)?.bytes !== file.bytes)) ||
+        project.files.some(file => isGraphic(file) && !files.some(next => next.path === file.path))
       const changed = files.length !== project.files.length ||
         files.some((file, index) => file.path !== project.files[index]?.path || file.kind !== project.files[index]?.kind ||
           file.bytes !== project.files[index]?.bytes || file.modified !== project.files[index]?.modified)
@@ -640,7 +722,14 @@ class Underleaf {
         this.renderOutline()
         this.updateStatus()
         this.makeCheckpointSoon()
-        this.scheduleBuild()
+        this.scheduleBuild(figureChanged && !!this.preview)
+      }
+      if (figureChanged && this.active && files.some(file => file.path === this.active && isGraphic(file))) {
+        const asset = files.find(file => file.path === this.active)!
+        if (earlier.get(asset.path)?.modified !== asset.modified) {
+          this.revAsset()
+          this.showAsset(project, asset, this.openRequest)
+        }
       }
     } finally { this.refreshBusy = false }
   }
@@ -652,6 +741,46 @@ class Underleaf {
       this.editor.replace(disk.text, false)
       if (this.mode === 'visual' && this.active === path) this.visual.show(disk.text)
     } else this.editor.forget(path)
+  }
+
+  private async sources() {
+    const project = this.project
+    if (!project) return []
+    await this.flush()
+    const result = await api.index(project.id)
+    if (this.project !== project) return []
+    if (result.truncated) throw Error('The project index is too large for a safe whole-project edit.')
+    return result.files
+  }
+
+  private async applyEdits(edits: IndexedFile[], label: string) {
+    const project = this.project
+    if (!project || !edits.length) return
+    if (this.applyingEdits) throw Error('A project edit is already being applied.')
+    this.applyingEdits = true
+    const mode = this.mode
+    this.setMode('source')
+    this.editor.setLocked(true)
+    try {
+      await this.flush()
+      await api.checkpoint(project.id, label)
+      const revisions = await api.saveBatch(project.id, edits)
+      for (const edit of edits) {
+        const buffer = this.buffers.get(edit.path)
+        if (!buffer) continue
+        buffer.text = buffer.saved = edit.text
+        buffer.revision = revisions[edit.path]
+        if (this.editor.active === edit.path) this.editor.replace(edit.text)
+        else this.editor.forget(edit.path)
+      }
+      await this.refreshFiles()
+      this.renderOutline()
+      this.updateStatus()
+    } finally {
+      this.editor.setLocked(false)
+      if (mode === 'visual') this.setMode('visual')
+      this.applyingEdits = false
+    }
   }
 
   private async refreshFiles() {
@@ -722,13 +851,25 @@ class Underleaf {
     header.innerHTML = `${icon(prefs.outline ? 'chevron-down' : 'chevron-right', 13)} <span>Outline</span>`
     if (!prefs.outline) return
     const file = this.buffers.get(this.active)
-    const headings = file ? structure(file.text, this.active).headings : []
+    const document = this.editor.active === this.active ? this.editor.current?.state.doc.toString() : undefined
+    const headings = file ? this.manuscript.file(this.active, document ?? file.text).sections : []
     const base = Math.min(...headings.map(heading => heading.level))
-    list.innerHTML = headings.map(({ title, line, level }) =>
-      `<button type="button" class="outline-item" data-action="outline-jump" data-line="${line}"
-       style="--indent:${level - base}" title="${esc(title)} · line ${line}">${icon('align-left', 13)} <span>${esc(title)}</span></button>`).join('') ||
+    list.innerHTML = headings.map(({ title, line, level, words }, index) =>
+      `<button type="button" class="outline-item" data-action="outline-jump" data-line="${line}" data-section="${index}" draggable="true"
+       style="--indent:${level - base}" title="${esc(title)} · line ${line} · ${words} words. Drag to move.">${icon('align-left', 13)} <span>${esc(title)}</span></button>`).join('') ||
       '<p class="empty-sidebar">No headings in this file.</p>'
     this.markOutline()
+  }
+
+  private moveSection(from: number, to: number) {
+    const source = this.editor.current?.state.doc.toString()
+    if (this.applyingEdits || !source || !this.active || this.editor.active !== this.active) return
+    const file = this.manuscript.file(this.active, source)
+    const reordered = reorderSections(source, file, from, to)
+    if (reordered === undefined) { if (from !== to) toast('Move sections within the same parent heading.'); return }
+    this.setMode('source')
+    this.editor.replace(reordered)
+    this.renderOutline()
   }
 
   private markOutline() {
@@ -786,7 +927,7 @@ class Underleaf {
     const hide = !reveal && panel === this.panel && !workspace.classList.contains('sidebar-hidden')
     workspace.classList.toggle('sidebar-hidden', hide)
     this.panel = panel
-    for (const name of ['files', 'project-search', 'history'] as const) {
+    for (const name of ['files', 'project-search', 'history', 'manuscript'] as const) {
       const id = name === 'project-search' ? 'search-panel' : `${name}-panel`
       node(id).hidden = name !== panel
       actionButton(name).classList.toggle('selected', !hide && name === panel)
@@ -795,6 +936,7 @@ class Underleaf {
     if (hide) return
     if (panel === 'project-search') { input('project-query').focus(); input('project-query').select(); this.scheduleSearch() }
     if (panel === 'history') this.run(() => this.showHistory())
+    if (panel === 'manuscript') this.manuscript.render()
   }
 
   private applyPreferences() {
@@ -916,27 +1058,41 @@ class Underleaf {
     } else {
       row('Open', 'file-text', () => this.openFile(path))
       if (/\.tex$/i.test(path)) row('Set as main document', 'play', () => this.changeSettings({ main: path }))
-      if (/\.(pdf|png|jpe?g|svg|eps)$/i.test(path)) row('Insert image reference', 'image', () => this.insertImage(path))
+      if (/\.(pdf|png|jpe?g|svg|eps|webp)$/i.test(path)) {
+        row('Insert image reference', 'image', () => this.insertImage(path))
+        row('Regenerate figure…', 'refresh-cw', () => this.manuscript.figure(path))
+        row('Configure figure script…', 'settings', () => this.manuscript.figure(path, true))
+      }
     }
     row('Rename or move', 'arrow-right', () => this.renameFile(path), { separator: true })
     row('Move to trash', 'trash-2', () => this.trashFile(path), { danger: true })
     this.menu.open(anchor, rows, point)
   }
 
-  private scheduleBuild() {
+  private scheduleBuild(figure = false) {
+    this.pendingFigureBuild ||= figure
     clearTimeout(this.pendingCompile)
-    if (!this.project?.settings.autoCompile || !this.project.settings.main || !this.dirtyBuild) return
-    this.pendingCompile = window.setTimeout(() => this.run(() => this.compile()), 1050)
+    if ((!this.project?.settings.autoCompile && !this.pendingFigureBuild) ||
+      !this.project?.settings.main || !this.dirtyBuild) return
+    this.pendingCompile = window.setTimeout(() => this.run(() => this.compile()), this.pendingFigureBuild ? 350 : 850)
   }
 
-  private async compile(clean = false, initial = false) {
-    const project = this.project
-    if (!project || (!initial && this.switching)) return
+  private trackBuild(project: Project, work: () => Promise<void>) {
     if (this.building) return this.building
     clearTimeout(this.pendingCompile)
-    const task = this.performBuild(project, clean).finally(() => {
+    this.pendingFigureBuild = false
+    this.buildStatus = 'Compiling…'
+    this.buildError = ''
+    const task = work().catch(error => {
+      this.dirtyBuild = false
+      this.buildStatus = 'Build failed'
+      this.buildError = errorText(error)
+      if (!this.preview) this.pdfPlaceholder('PDF preview unavailable', this.buildError)
+      this.openDock('issues')
+    }).finally(() => {
       this.building = undefined
       this.showBuildStatus()
+      this.updateTools()
       if (this.dirtyBuild && project === this.project && !this.switching) this.scheduleBuild()
     })
     this.building = task
@@ -944,46 +1100,99 @@ class Underleaf {
     return task
   }
 
-  private async performBuild(project: Project, clean: boolean) {
-    this.buildError = ''
-    try {
+  private focusInclude(project: Project) {
+    const view = this.editor.current
+    if (!view) return undefined
+    const position = view.state.selection.main.head
+    if (this.active === project.settings.main) {
+      return this.manuscript.file(this.active, view.state.doc.toString()).commands.find(cmd =>
+        cmd.name === 'include' && cmd.from <= position && position <= cmd.to)?.args[0]?.text.trim().replace(/\.tex$/i, '')
+    }
+    return this.manuscript.index.includeAt(project.settings.main, this.active, position)
+  }
+
+  private async compile(clean = false, initial = false, options?: BuildOptions) {
+    const project = this.project
+    if (!project || (!initial && this.switching)) return
+    return this.trackBuild(project, async () => {
       await this.flush()
       this.dirtyBuild = false
-      this.buildStatus = 'Compiling…'
-      this.showBuildStatus()
-      if (!this.preview) {
-        node('pdf-empty').hidden = false
-        node('pdf-empty').querySelector('strong')!.textContent = 'Compiling document…'
-        node('pdf-empty').querySelector('p')!.textContent = ''
-      }
-      const result = await api.compile(project.id, clean)
+      if (!this.preview) this.pdfPlaceholder('Compiling document…', '')
+      const scoped = !clean && !options?.profile && project.settings.focusIncludes ? this.focusInclude(project) : undefined
+      const result = await api.compile(project.id, clean, { include: scoped, ...options })
+      await this.acceptBuild(project, result)
+    })
+  }
+
+  private async acceptBuild(project: Project, result: Build) {
+    if (project !== this.project) return
+    this.build = result
+    this.buildStatus = result.cancelled ? 'Build stopped' : result.ok ?
+      `Compiled in ${result.elapsedMs < 1000 ? `${result.elapsedMs} ms` : `${(result.elapsedMs / 1000).toFixed(1)} s`}` : 'Build failed'
+    if (result.include && result.ok) this.buildStatus = 'Focused · ' + result.include
+    const status = node('build-status')
+    status.title = result.runner === 'latexmk-fallback' ? 'Snapshots unavailable for this build. Compiled with latexmk.' :
+      result.runner === 'tenkana' ? 'Compiled through Tenkana' : 'Compiled with latexmk'
+    if (result.preview) {
+      const bytes = await api.pdf(project.id, result.preview)
       if (project !== this.project) return
-      this.build = result
-      this.buildStatus = result.cancelled ? 'Build stopped' : result.ok ?
-        `Compiled in ${result.elapsedMs < 1000 ? `${result.elapsedMs} ms` : `${(result.elapsedMs / 1000).toFixed(1)} s`}` : 'Build failed'
-      if (result.preview) {
-        const bytes = await api.pdf(project.id, result.preview)
-        if (project !== this.project) return
-        await this.pdf.load(bytes)
-        this.preview = result.preview
-        node('pdf-empty').hidden = true
-        const pdfQuery = $<HTMLInputElement>('#pdf-search input')
-        if (!node('pdf-search').hidden && pdfQuery.value) {
-          this.run(async () => { await this.pdf.find(pdfQuery.value); this.updatePdfSearch() })
-        }
+      await this.pdf.load(bytes)
+      this.preview = result.preview
+      node('pdf-empty').hidden = true
+      const pdfQuery = $<HTMLInputElement>('#pdf-search input')
+      if (!node('pdf-search').hidden && pdfQuery.value) {
+        this.run(async () => { await this.pdf.find(pdfQuery.value); this.updatePdfSearch() })
       }
-      if (!result.ok && !result.cancelled) this.openDock('issues')
-      if (!this.preview) this.pdfPlaceholder(result.cancelled ? 'Build stopped' : 'No PDF was generated', 'Open the build log to see compiler output.')
-      this.editor.refreshIssues()
-      this.renderDock()
-    } catch (error) {
-      this.dirtyBuild = false
-      this.buildStatus = 'Build failed'
-      this.buildError = errorText(error)
-      if (!this.preview) this.pdfPlaceholder('PDF preview unavailable', this.buildError)
-      this.openDock('issues')
     }
-    this.updateTools()
+    if (!result.ok && !result.cancelled) this.openDock('issues')
+    if (!this.preview) this.pdfPlaceholder(result.cancelled ? 'Build stopped' : 'No PDF was generated', 'Open the build log to see compiler output.')
+    this.editor.refreshIssues()
+    this.renderDock()
+    this.manuscript.build(result)
+  }
+
+  private async compileFocused() {
+    const project = this.project
+    if (!project) return
+    await this.refreshIndex()
+    const include = this.focusInclude(project)
+    if (!include) { toast('Place the cursor on an include or open an included chapter.'); return }
+    return this.compile(false, false, { include })
+  }
+
+  private parallelProfiles() {
+    const project = this.project
+    if (!project) return
+    return this.trackBuild(project, async () => {
+      await this.flush()
+      this.dirtyBuild = false
+      const names = ['draft', 'final'] as const
+      const results = await Promise.allSettled(names.map(profile => api.compile(project.id, false, { profile, snapshots: false })))
+      if (this.project !== project) return
+      const available = results.flatMap((result, index) => result.status === 'fulfilled' ? [{ profile: names[index], build: result.value }] : [])
+      const preferred = available.find(item => item.profile === 'final' && item.build.ok)
+        || available.find(item => item.build.ok) || available.at(-1)
+      if (preferred) await this.acceptBuild(project, preferred.build)
+      else this.buildStatus = 'Build failed'
+      const view = dialog('Build profiles', results.map((result, index) => {
+        const name = names[index] === 'draft' ? 'Draft' : 'Final'
+        const summary = result.status === 'rejected' ? errorText(result.reason) : result.value.cancelled ? 'Stopped' :
+          result.value.ok ? `Compiled · ${result.value.elapsedMs} ms` : 'Build failed'
+        return `<div class="profile-result"><div><strong>${name}</strong><small>${esc(summary)}</small></div>
+          ${result.status === 'fulfilled' && result.value.preview ? `<button type="button" class="secondary" data-profile="${names[index]}">Preview</button>` : ''}</div>`
+      }).join(''))
+      $('.modal-body', view).addEventListener('click', event => {
+        const selected = (event.target as Element).closest<HTMLElement>('[data-profile]')?.dataset.profile
+        const result = available.find(item => item.profile === selected)
+        if (!result) return
+        view.close()
+        this.run(async () => {
+          await this.acceptBuild(project, result.build)
+          this.showBuildStatus()
+          this.updateTools()
+        })
+      })
+    })
   }
 
   private pdfPlaceholder(title: string, detail: string) {
@@ -1048,6 +1257,12 @@ class Underleaf {
     node('page-total').textContent = total ? String(total) : '–'
     node('zoom-value').innerHTML = `${fit === 'width' ? 'Fit width' : fit === 'page' ? 'Fit page' : Math.round(scale * 100) + '%'} ${icon('chevron-down', 12)}`
     node('pdf-scale').textContent = total ? `${Math.round(scale * 100)}%` : ''
+    const compact = actionButton('manuscript-budget')
+    const target = this.project?.settings.pageTarget || 0
+    compact.hidden = !target || !total || !!this.build?.include
+    compact.textContent = `${total} / ${target} pages`
+    compact.classList.toggle('over', total > target)
+    compact.title = 'Open manuscript page budget'
     node('pdf-renderer').textContent = total ? 'Double-click the PDF to jump to source' : 'SyncTeX'
     actionButton('prev-page').disabled = page <= 1
     actionButton('next-page').disabled = page >= total
@@ -1073,7 +1288,7 @@ class Underleaf {
     if (!this.project || !name) return
     const destination = await api.chooseDestination(`Save ${name}`, name)
     if (destination) {
-      await api.exportOutput(this.project.id, name, destination)
+      await api.exportOutput(this.project.id, name, destination, this.build?.cacheKey)
       toast(`Saved ${name}`)
     }
   }
@@ -1261,6 +1476,7 @@ class Underleaf {
       this.preview = undefined
       this.pdf.clear()
       this.build = undefined
+      this.manuscript.clearBuild()
       this.buildStatus = 'Ready'
       this.showBuildStatus()
       this.pdfPlaceholder('PDF preview', 'Compile your project to see the typeset document.')
@@ -1268,6 +1484,9 @@ class Underleaf {
     }
     if (settings.autoCompile) this.scheduleBuild()
     else clearTimeout(this.pendingCompile)
+    this.updatePdf(this.pdf.page, this.pdf.total, this.pdf.zoomScale)
+    this.manuscript.render()
+    this.run(() => this.manuscript.lint())
   }
 
   private async settings() {
@@ -1280,13 +1499,30 @@ class Underleaf {
       toggle('Compile after saving changes', 'autoCompile', config.autoCompile) +
       toggle('Stop on the first error', 'haltOnError', config.haltOnError) +
       toggle('Draft compile (skip graphics)', 'draft', config.draft) +
-      toggle('Enable TeX shell escape for this project', 'shellEscape', config.shellEscape) : '') +
+      toggle('Enable TeX shell escape for this project', 'shellEscape', config.shellEscape) +
+      toggle('Use Tenkana snapshots when available', 'snapshots', config.snapshots) +
+      toggle('Focus compile on the include at the cursor', 'focusIncludes', config.focusIncludes) +
+      '<h3>Local authoring tools</h3>' +
+      toggle('Run ChkTeX while editing', 'lintChktex', config.lintChktex) +
+      toggle('Run local LanguageTool while editing', 'lintLanguage', config.lintLanguage) +
+      field('LanguageTool language', 'lang', config.language || 'en-US', 'text', 'maxlength="15"') +
+      `<div class="library-field">${field('Bibliography PDF folder', 'library', config.bibliographyDirectory || '')}
+       <button type="button" class="secondary" data-browse="library">Browse</button></div>` +
+      `<div class="library-field">${field('LanguageTool installation folder', 'ltdir', config.languageToolDirectory || '')}
+       <button type="button" class="secondary" data-browse="ltdir">Browse</button></div>` : '') +
       '<h3>Editor</h3>' +
       toggle('Wrap long lines', 'wrap', prefs.wrap) + toggle('Show line numbers', 'lineNumbers', prefs.lineNumbers) +
       toggle('Show completions as you type', 'completion', prefs.completion) + toggle('Check LaTeX structure', 'syntax', prefs.syntax) +
       toggle('Check English spelling', 'spelling', prefs.spelling) + toggle('Dark theme', 'dark', prefs.dark) +
       field('Source font size', 'font', String(prefs.font), 'number', 'min="10" max="25" required')
-    const result = await form('Settings', fields, 'Save settings')
+    const result = await form('Settings', fields, 'Save settings', { mount: view => {
+      for (const [name, title] of [['library', 'Choose the local bibliography PDF folder'], ['ltdir', 'Choose the extracted LanguageTool installation']]) {
+        view.querySelector(`[data-browse="${name}"]`)?.addEventListener('click', () => this.run(async () => {
+          const folder = await api.chooseDirectory(title)
+          if (folder) $<HTMLInputElement>(`input[name="${name}"]`, view).value = folder
+        }))
+      }
+    } })
     if (!result) return
     for (const key of ['wrap', 'lineNumbers', 'completion', 'syntax', 'spelling', 'dark'] as const) prefs[key] = result.has(key)
     prefs.font = Number(result.get('font')) || 13
@@ -1295,6 +1531,10 @@ class Underleaf {
     if (config && this.project === project) await this.changeSettings({
       main: String(result.get('main')), engine: String(result.get('engine')), autoCompile: result.has('autoCompile'),
       haltOnError: result.has('haltOnError'), shellEscape: result.has('shellEscape'), draft: result.has('draft'),
+      snapshots: result.has('snapshots'), focusIncludes: result.has('focusIncludes'),
+      lintChktex: result.has('lintChktex'), lintLanguage: result.has('lintLanguage'),
+      language: String(result.get('lang') || 'en-US'), bibliographyDirectory: String(result.get('library') || ''),
+      languageToolDirectory: String(result.get('ltdir') || ''),
     })
   }
 
@@ -1345,25 +1585,6 @@ class Underleaf {
     })
   }
 
-  private async insertTable() {
-    if (!this.buffers.has(this.active)) return
-    this.setMode('source')
-    const data = await form('Insert LaTeX table',
-      field('Columns', 'columns', '3', 'number', 'min="1" max="12" required') +
-      field('Body rows', 'rows', '2', 'number', 'min="1" max="30" required') +
-      toggle('Include header row', 'header', true), 'Insert table')
-    if (!data) return
-    const columns = Number(data.get('columns')), rows = Number(data.get('rows'))
-    const backslash = String.fromCharCode(92)
-    const rowEnd = ' ' + backslash.repeat(2)
-    const columnsText = Array.from({ length: columns }, (_, index) => `Column ${index + 1}`).join(' & ')
-    const body = Array.from({ length: rows }, () => '    ' + Array.from({ length: columns }, () => ' ').join(' & ') + rowEnd)
-    this.editor.insert([
-      '\\begin{table}[htbp]', '  \\centering', `  \\begin{tabular}{${'l'.repeat(columns)}}`,
-      ...(data.has('header') ? ['    \\hline', '    ' + columnsText + rowEnd, '    \\hline'] : []),
-      ...body, '    \\hline', '  \\end{tabular}', '  \\caption{Caption}', '\\end{table}', '',
-    ].join('\n'))
-  }
 
   private insertImage(path?: string) {
     if (!this.project || !this.buffers.has(this.active)) return
@@ -1386,6 +1607,7 @@ class Underleaf {
   }
 
   private action(action: string, anchor?: HTMLElement): Promise<unknown> | unknown {
+    if (this.applyingEdits) return
     const data = anchor?.dataset || {}
     const path = anchor?.closest<HTMLElement>('[data-path]')?.dataset.path
     const project = this.project
@@ -1407,10 +1629,17 @@ class Underleaf {
       case 'settings': return this.settings()
       case 'keys': return this.shortcuts()
       case 'theme': prefs.dark = !prefs.dark; this.applyPreferences(); this.persistPreferences(); return
-      case 'quick':
+      case 'quick': {
         if (!project) return
-        return quickOpen('Quick open', 'Search project files', project.files.filter(file => file.kind !== 'dir'),
-          item => basename(item.path), item => dirname(item.path), item => this.run(() => this.openFile(item.path)))
+        const items = [
+          ...project.files.filter(file => file.kind !== 'dir').map(file =>
+            ({ name: basename(file.path), detail: dirname(file.path), category: 'File', path: file.path, line: undefined, column: undefined })),
+          ...this.manuscript.index.jumps(),
+        ]
+        return quickOpen('Quick open', 'Find files, labels, sections, cite keys, and macros', items,
+          item => item.name, item => item.category + (item.detail ? ' · ' + item.detail : ''),
+          item => this.run(() => this.openFile(item.path, item.line, item.column)))
+      }
       case 'layout':
         if (anchor) this.menu.open(anchor, ([
           ['split', 'Side by side', 'layout-panel-left'], ['source', 'Editor only', 'panel-left'], ['pdf', 'PDF only', 'panel-right'],
@@ -1421,6 +1650,12 @@ class Underleaf {
       case 'files': return this.setPanel('files')
       case 'project-search': return this.setPanel('project-search', !anchor)
       case 'history': return this.setPanel('history', !anchor)
+      case 'manuscript': return this.setPanel('manuscript', !anchor)
+      case 'manuscript-tab': return this.manuscript.pickTab(data.tab as 'overview' | 'checks' | 'tasks' | 'symbols')
+      case 'manuscript-jump': return this.manuscript.jump(Number(data.index))
+      case 'manuscript-budget': this.setPanel('manuscript', true); return this.manuscript.pickTab('overview')
+      case 'budgets': return this.manuscript.budgets()
+      case 'run-prose-checks': return this.manuscript.lint(true)
       case 'toggle-replace': node('replace-fields').hidden = !node('replace-fields').hidden; return
       case 'replace-project': return this.replaceProject()
       case 'case':
@@ -1469,7 +1704,18 @@ class Underleaf {
       case 'italic': return this.mode === 'visual' ? this.visual.mark('italic') : this.editor.wrap('\\textit{', '}')
       case 'section': return this.editor.wrap('\\section{', '}')
       case 'list': return this.editor.wrap('\\begin{itemize}\n  \\item ', '\n\\end{itemize}')
-      case 'table': return this.insertTable()
+      case 'table': this.setMode('source'); return this.manuscript.table()
+      case 'rename-symbol': return this.manuscript.rename()
+      case 'regenerate-figure': if (path) return this.manuscript.figure(path); return
+      case 'writing-tools':
+        if (anchor) this.menu.open(anchor, [
+          row('Rename project symbol…', 'text-cursor', () => this.manuscript.rename(), { key: 'F2' }),
+          row('Smart paste…', 'clipboard', () => { this.setMode('source'); return this.manuscript.smartPaste() }),
+          row('Table grid…', 'table-2', () => { this.setMode('source'); this.manuscript.table() }),
+          row('LaTeX scratchpad…', 'terminal', () => this.manuscript.scratchpad(), { separator: true }),
+          row('TikZ preview…', 'image', () => this.manuscript.tikz()),
+        ])
+        return
       case 'symbols': return this.symbolPicker()
       case 'insert-image': return this.insertImage()
       case 'save': return this.flush()
@@ -1483,6 +1729,11 @@ class Underleaf {
         return this.compile()
       case 'build-menu':
         if (anchor && project) this.menu.open(anchor, [
+          row('Build final PDF', 'play', () => this.compile(false, false, { profile: 'final' })),
+          row('Build draft PDF', 'image', () => this.compile(false, false, { profile: 'draft' })),
+          row('Build draft and final in parallel', 'files', () => this.parallelProfiles()),
+          row('Compile include at cursor', 'file-code-2', () => this.compileFocused(), { separator: true }),
+          row('Compile with snapshots', 'clock-3', () => this.compile(false, false, { snapshots: true })),
           row('Compile from scratch', 'refresh-cw', () => this.compile(true)),
           row('Auto compile', project.settings.autoCompile ? 'check' : 'play',
             () => this.changeSettings({ autoCompile: !project.settings.autoCompile })),
@@ -1511,6 +1762,15 @@ class Underleaf {
         quickOpen('PDF bookmarks', 'Filter bookmarks', items, item => item.name,
           item => item.level ? 'Subsection' : '', item => this.run(() => this.pdf.visit(item.destination)))
       })
+      case 'pdf-tools':
+        if (anchor) this.menu.open(anchor, [
+          row('Outline overfull boxes', this.manuscript.overlayEnabled('boxes') ? 'check' : 'square', () => this.manuscript.overlay('boxes')),
+          row('Float reference arrows', this.manuscript.overlayEnabled('floats') ? 'check' : 'arrow-up-right', () => this.manuscript.overlay('floats')),
+          row('Copy LaTeX source of selection', 'clipboard', () => this.manuscript.copySource(), { separator: true }),
+          row('Page budget', 'list-tree', () => this.setPanel('manuscript', true)),
+        ])
+        return
+      case 'copy-source': return this.manuscript.copySource()
       case 'export-pdf': return this.exportPdf()
       case 'export-output': return this.exportOutput(data.name || '')
       case 'sync-forward': return this.forward()

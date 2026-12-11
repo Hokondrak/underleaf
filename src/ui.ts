@@ -25,7 +25,7 @@ export const workspace = `
     ${icon('folder-open', 16)} <strong id="project-name">Opening workspace…</strong> ${icon('chevrons-up-down', 13)}
   </button>
   <div class="appbar-spacer"></div>
-  <button type="button" class="quick-open" data-action="quick" title="Quick open (Ctrl+P)">${icon('search', 15)}<span>Quick open</span>${shortcut('Ctrl P')}</button>
+  <button type="button" class="quick-open" data-action="quick" title="Quick open files and symbols (Ctrl+P)">${icon('search', 15)}<span>Quick open</span>${shortcut('Ctrl P')}</button>
   ${button('layout', 'Change workspace layout', 'layout-panel-left')}
   ${button('settings', 'Settings', 'settings')}
 </header>
@@ -35,6 +35,7 @@ export const workspace = `
       ${button('files', 'Project files', 'files', 'rail-button selected')}
       ${button('project-search', 'Search project (Ctrl+Shift+F)', 'search', 'rail-button')}
       ${button('history', 'Project history', 'history', 'rail-button')}
+      ${button('manuscript', 'Manuscript overview and checks', 'list-tree', 'rail-button')}
     </div>
     <div class="rail-group rail-bottom">
       ${button('keys', 'Keyboard shortcuts', 'circle-help', 'rail-button')}
@@ -78,6 +79,11 @@ export const workspace = `
       <div class="sidebar-header"><h2>History</h2>${button('checkpoint', 'Create named checkpoint', 'plus')}</div>
       <div id="history-items" class="scrollable"></div>
     </section>
+    <section id="manuscript-panel" class="sidebar-panel" hidden>
+      <div class="sidebar-header"><h2>Manuscript</h2>${button('budgets', 'Manuscript targets', 'settings')}</div>
+      <div class="manuscript-tabs" role="group" aria-label="Manuscript panels"></div>
+      <div id="manuscript-content" class="scrollable"></div>
+    </section>
     <div class="side-resize" id="side-resize" role="separator" aria-label="Resize sidebar" aria-orientation="vertical"></div>
   </aside>
   <section class="editor-pane" aria-label="Document editor">
@@ -101,6 +107,7 @@ export const workspace = `
         ${button('insert-image', 'Insert image', 'image', 'hide-narrow')}
       </div>
       <div class="toolbar-spacer"></div>
+      ${button('writing-tools', 'Writing tools', 'ellipsis')}
       ${button('find', 'Find and replace in this file (Ctrl+F)', 'search')}
       ${button('sync-forward', 'Jump to PDF from source (Ctrl+Alt+J)', 'arrow-right')}
     </div>
@@ -152,6 +159,7 @@ export const workspace = `
       <div class="pdf-tools">
         ${button('find-pdf', 'Find in PDF (Ctrl+Shift+G)', 'search')}
         ${button('sync-backward', 'Jump to source from PDF', 'arrow-left')}
+        ${button('pdf-tools', 'PDF tools', 'ellipsis')}
       </div>
     </div>
     <div class="pdf-stage">
@@ -165,7 +173,7 @@ export const workspace = `
         ${button('close-pdf-find', 'Close PDF search', 'x')}
       </div>
     </div>
-    <div id="pdf-footer"><span id="pdf-renderer">SyncTeX</span><span id="pdf-scale"></span></div>
+    <div id="pdf-footer"><span id="pdf-renderer">SyncTeX</span><button type="button" class="page-budget-compact" data-action="manuscript-budget" hidden></button><span id="pdf-scale"></span></div>
   </section>
 </main>
 <footer class="statusbar">

@@ -10,13 +10,25 @@ export interface Project {
 }
 export interface Settings {
   main: string; engine: string; autoCompile: boolean; haltOnError: boolean; shellEscape: boolean; draft: boolean
+  snapshots: boolean; focusIncludes: boolean; pageTarget: number; sectionWordTarget: number
+  bibliographyDirectory: string; lintChktex: boolean; lintLanguage: boolean; language: string; languageToolDirectory: string
+  figureRecipes: Record<string, FigureRecipe>
 }
+export interface FigureRecipe { script: string; args: string[] }
+export interface BuildOptions { profile?: 'draft' | 'final'; include?: string; snapshots?: boolean }
+export interface ToolResult { ok: boolean; output: string }
+export interface DiagramPoint { name: string; x: number; y: number }
+export interface Fragment { token: string; points: DiagramPoint[]; lower?: [number, number]; upper?: [number, number]; units?: [number, number] }
+export interface LanguageMatch { offset: number; length: number; message: string; rule?: { id: string } }
+export interface Overfull { path: string; line: number; end: number; excess: number }
+
 export interface BuildIssue {
   severity: 'error' | 'warning' | 'info'; message: string; path?: string; line?: number
 }
 export interface Build {
   ok: boolean; cancelled: boolean; elapsedMs: number; log: string
   diagnostics: BuildIssue[]; preview?: string; outputs: string[]
+  cacheKey: string; runner: 'latexmk' | 'tenkana' | 'latexmk-fallback'; include?: string; overfull: Overfull[]
 }
 export interface Template { id: string; name: string; source: 'zip' | 'project'; timestamp: number; settings?: Settings }
 export interface Snapshot { id: string; timestamp: number; label: string; files: Record<string, string> }
@@ -42,13 +54,13 @@ export const api = {
     invoke<string[]>('import_files', { id, files, directory }),
   asset: (id: string, path: string) => invoke<ArrayBuffer>('read_asset', { id, path }),
   settings: (id: string, settings: Settings) => invoke<Settings>('save_settings', { id, settings }),
-  compile: (id: string, clean = false) => invoke<Build>('compile', { id, clean }),
+  compile: (id: string, clean = false, options?: BuildOptions) => invoke<Build>('compile', { id, clean, options }),
   cancel: (id: string) => invoke<void>('cancel_compile', { id }),
   pdf: (id: string, token: string) => invoke<ArrayBuffer>('preview_pdf', { id, token }),
   exportPdf: (id: string, token: string, destination: string) =>
     invoke<void>('export_pdf', { id, token, destination }),
-  exportOutput: (id: string, name: string, destination: string) =>
-    invoke<void>('export_output', { id, name, destination }),
+  exportOutput: (id: string, name: string, destination: string, cacheKey?: string) =>
+    invoke<void>('export_output', { id, name, destination, cacheKey }),
   forward: (id: string, token: string, source: string, line: number, column: number) =>
     invoke<PdfLocation>('sync_forward', { id, token, source, line, column }),
   backward: (id: string, token: string, page: number, x: number, y: number) =>
@@ -61,6 +73,16 @@ export const api = {
   importTemplate: (archive: string, name: string) => invoke<Template>('template_import', { archive, name }),
   applyTemplate: (id: string, template: string, path: string) => invoke<void>('template_apply', { id, template, path }),
   removeTemplate: (template: string) => invoke<void>('template_remove', { template }),
+  watch: (id: string) => invoke<void>('watch_project', { id }),
+  saveBatch: (id: string, edits: IndexedFile[]) => invoke<Record<string, string>>('save_batch', { id, edits }),
+  saveFigure: (id: string, bytes: number[]) => invoke<string>('save_figure', { id, bytes }),
+  openReferencePdf: (id: string, candidates: string[]) => invoke<void>('open_reference_pdf', { id, candidates }),
+  regenerateFigure: (id: string, path: string) => invoke<ToolResult>('regenerate_figure', { id, path }),
+  chktex: (id: string, path: string, source: string) => invoke<ToolResult>('chktex', { id, path, source }),
+  languageTool: (id: string, text: string, language: string) => invoke<{ matches: LanguageMatch[] }>('language_tool', { id, text, language }),
+  fragment: (id: string, preamble: string, body: string, names: string[] = []) =>
+    invoke<Fragment>('render_fragment', { id, preamble, body, names }),
+  fragmentPdf: (id: string, token: string) => invoke<ArrayBuffer>('fragment_pdf', { id, token }),
   chooseDirectory: (title: string) => open({ title, directory: true, multiple: false }),
   chooseFiles: (title: string) => open({ title, multiple: true }),
   chooseZip: (title = 'Import ZIP project') => open({ title, filters: [{ name: 'ZIP archive', extensions: ['zip'] }] }),

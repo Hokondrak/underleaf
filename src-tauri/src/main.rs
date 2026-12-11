@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod authoring;
 mod compiler;
 mod history;
 mod project;
@@ -13,6 +14,10 @@ use std::sync::Mutex;
 use tauri::{Manager, State, ipc::Response};
 
 struct SnapshotLock(Mutex<()>);
+struct ProjectWatcher(Mutex<Option<notify::RecommendedWatcher>>);
+struct FragmentLock(Mutex<()>);
+struct BatchLock(Mutex<()>);
+struct LanguageTool(Mutex<authoring::LanguageServer>);
 
 #[tauri::command]
 async fn startup(window: tauri::Window) -> Result<Project> {
@@ -203,11 +208,17 @@ fn save_settings(state: State<'_, Workspace>, id: String, settings: Settings) ->
 }
 
 #[tauri::command]
-async fn compile(window: tauri::Window, id: String, clean: bool) -> Result<compiler::Build> {
+async fn compile(
+    window: tauri::Window,
+    id: String,
+    clean: bool,
+    options: Option<compiler::BuildOptions>,
+) -> Result<compiler::Build> {
     let state = window.state::<Workspace>();
     let session = state.session(&id)?;
     let builds = state.builds.clone();
-    background(move || compiler::compile(&session, &builds, clean)).await
+    background(move || compiler::compile(&session, &builds, clean, options.unwrap_or_default()))
+        .await
 }
 
 #[tauri::command]
@@ -251,11 +262,12 @@ async fn export_output(
     id: String,
     name: String,
     destination: String,
+    cache_key: Option<String>,
 ) -> Result<()> {
     let session = window.state::<Workspace>().session(&id)?;
     background(move || {
         copy_out(
-            &compiler::output_path(&session, &name)?,
+            &compiler::output_path(&session, &name, cache_key.as_deref())?,
             Path::new(&destination),
         )
     })
@@ -383,10 +395,136 @@ async fn template_remove(window: tauri::Window, template: String) -> Result<()> 
     background(move || window.state::<Workspace>().templates.remove(&template)).await
 }
 
+#[tauri::command]
+fn watch_project(window: tauri::Window, id: String) -> Result<()> {
+    let session = window.state::<Workspace>().session(&id)?;
+    let watcher = authoring::watch(&session, window.clone())?;
+    *window
+        .state::<ProjectWatcher>()
+        .0
+        .lock()
+        .map_err(describe)? = Some(watcher);
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_batch(
+    window: tauri::Window,
+    id: String,
+    edits: Vec<Edit>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let session = window.state::<Workspace>().session(&id)?;
+    background(move || {
+        let lock = window.state::<BatchLock>();
+        let _guard = lock.inner().0.lock().map_err(describe)?;
+        authoring::save_batch(&session, edits)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_figure(window: tauri::Window, id: String, bytes: Vec<u8>) -> Result<String> {
+    let session = window.state::<Workspace>().session(&id)?;
+    background(move || authoring::save_figure(&session, bytes)).await
+}
+
+#[tauri::command]
+async fn open_reference_pdf(
+    window: tauri::Window,
+    id: String,
+    candidates: Vec<String>,
+) -> Result<()> {
+    let session = window.state::<Workspace>().session(&id)?;
+    background(move || authoring::open_reference_pdf(&session, candidates)).await
+}
+
+#[tauri::command]
+async fn regenerate_figure(
+    window: tauri::Window,
+    id: String,
+    path: String,
+) -> Result<authoring::ToolResult> {
+    let session = window.state::<Workspace>().session(&id)?;
+    background(move || authoring::regenerate(&session, &path)).await
+}
+
+#[tauri::command]
+async fn chktex(
+    window: tauri::Window,
+    id: String,
+    path: String,
+    source: String,
+) -> Result<authoring::ToolResult> {
+    let session = window.state::<Workspace>().session(&id)?;
+    background(move || authoring::chktex(&session, &path, &source)).await
+}
+
+#[tauri::command]
+async fn language_tool(
+    window: tauri::Window,
+    id: String,
+    text: String,
+    language: String,
+) -> Result<serde_json::Value> {
+    let settings = window.state::<Workspace>().session(&id)?.settings()?;
+    background(move || {
+        if let Ok(value) = authoring::language_tool(&text, &language) {
+            return Ok(value);
+        }
+        if settings.language_tool_directory.is_empty() {
+            return Err("Set a local LanguageTool installation in Settings, or start a local server on port 8081.".into());
+        }
+        let local = window.state::<LanguageTool>();
+        local.inner().0.lock().map_err(describe)?.start(Path::new(&settings.language_tool_directory))?;
+        for _attempt in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if let Ok(value) = authoring::language_tool(&text, &language) {
+                return Ok(value);
+            }
+        }
+        Err("LanguageTool could not check this text. Check the Java installation and language in Settings.".into())
+    }).await
+}
+
+#[tauri::command]
+async fn render_fragment(
+    window: tauri::Window,
+    id: String,
+    preamble: String,
+    body: String,
+    names: Vec<String>,
+) -> Result<authoring::Fragment> {
+    let session = window.state::<Workspace>().session(&id)?;
+    background(move || {
+        let lock = window.state::<FragmentLock>();
+        let _guard = lock.inner().0.lock().map_err(describe)?;
+        authoring::fragment(&session, &preamble, &body, names)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn fragment_pdf(window: tauri::Window, id: String, token: String) -> Result<Response> {
+    let session = window.state::<Workspace>().session(&id)?;
+    background(move || {
+        file_response(
+            &authoring::fragment_path(&session, &token)?,
+            24 * 1024 * 1024,
+        )
+    })
+    .await
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(SnapshotLock(Mutex::new(())))
+        .manage(ProjectWatcher(Mutex::new(None)))
+        .manage(FragmentLock(Mutex::new(())))
+        .manage(BatchLock(Mutex::new(())))
+        .manage(LanguageTool(Mutex::new(
+            authoring::LanguageServer::default(),
+        )))
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             app.manage(Workspace::new(data));
@@ -423,7 +561,16 @@ fn main() {
             template_save,
             template_import,
             template_apply,
-            template_remove
+            template_remove,
+            watch_project,
+            save_batch,
+            save_figure,
+            open_reference_pdf,
+            regenerate_figure,
+            chktex,
+            language_tool,
+            render_fragment,
+            fragment_pdf
         ])
         .run(tauri::generate_context!())
         .expect("Could not start Underleaf");

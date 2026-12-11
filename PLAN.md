@@ -29,3 +29,17 @@ Baseline references: [Overleaf editor](https://docs.overleaf.com/getting-started
 [compilation](https://docs.overleaf.com/getting-started/recompiling-your-project),
 [SyncTeX](https://docs.overleaf.com/navigating-in-the-editor/working-with-the-pdf-viewer/moving-between-the-editor-and-pdf),
 [history](https://docs.overleaf.com/writing-and-editing/history-and-versioning).
+
+## Manuscript upgrade
+
+| Area | Work | Acceptance |
+| --- | --- | --- |
+| Source index | Index citations, labels, macros, sections, figures, tasks, and terms from project files | Jump, rename, and check across a multi-file project while excluding comments and verbatim |
+| Authoring | Add math snippets, alignment, editable table grids, Word and MathML paste, and image import from the clipboard | Inspect generated LaTeX and undo generated edits in the source editor |
+| Preview | Use SyncTeX for reference thumbnails, PDF diagnostics, float links, and PDF-to-source selection; compile fragments with the project preamble | Locate content in a built PDF and preview project-defined commands without changing the manuscript |
+| Build | Watch folders, add cursor-scoped includes and parallel build profiles; wrap eligible builds in Tenkana | Keep final builds separate from partial previews and preserve the ordinary latexmk path |
+| Local tools | Run configured figure recipes on demand, cache TikZ previews by inputs, and integrate local grammar and TeX linting | Reuse unchanged output and trace lint, node, and build results back to source |
+
+Tenkana snapshots the preamble and selected later checkpoints. The last safe
+checkpoint can precede the edited page. SyncTeX maps typeset positions back
+to source locations, which can span an entire line or macro invocation.

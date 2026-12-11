@@ -18,6 +18,30 @@ interface Hit { page: number; indices: number[] }
 type Destination = string | unknown[]
 export interface Bookmark { name: string; destination: Destination; level: number }
 
+export interface PdfMarker { kind: 'overfull' | 'float'; from: PdfLocation; to?: PdfLocation; label: string }
+export interface PdfSelectionPoint { page: number; x: number; y: number }
+
+export async function fragmentCanvas(bytes: ArrayBuffer, maxWidth: number, maxHeight: number) {
+  const request = getDocument({ data: new Uint8Array(bytes), isEvalSupported: false, useSystemFonts: true })
+  try {
+    const pdf = await request.promise
+    const page = await pdf.getPage(1)
+    const size = page.getViewport({ scale: 1 })
+    const scale = Math.min(maxWidth / size.width, maxHeight / size.height, 3)
+    const viewport = page.getViewport({ scale })
+    const canvas = document.createElement('canvas')
+    const density = Math.min(devicePixelRatio || 1, 2)
+    canvas.width = Math.ceil(viewport.width * density)
+    canvas.height = Math.ceil(viewport.height * density)
+    canvas.style.width = `${viewport.width}px`
+    canvas.style.height = `${viewport.height}px`
+    const context = canvas.getContext('2d')
+    if (!context) throw Error('Could not render the fragment preview.')
+    await page.render({ canvasContext: context, viewport, transform: [density, 0, 0, density, 0, 0] }).promise
+    return canvas
+  } finally { await request.destroy() }
+}
+
 export class PdfViewer {
   private document?: PDFDocumentProxy
   private pages: Page[] = []
@@ -34,6 +58,7 @@ export class PdfViewer {
   private selectedHit = -1
   private layoutWidth = 0
   private layoutHeight = 0
+  private markers: PdfMarker[] = []
 
   constructor(private scroller: HTMLElement, private stack: HTMLElement,
     private onPage: (page: number, total: number, scale: number) => void,
@@ -101,6 +126,7 @@ export class PdfViewer {
 
   get total() { return this.pages.length }
   get page() { return this.current }
+  pageHeight(page: number) { return this.pages[page - 1]?.height || 792 }
   get zoomMode() { return this.mode }
   get zoomScale() { return this.scale }
   get hitCount() { return this.hits.length }
@@ -118,6 +144,7 @@ export class PdfViewer {
     this.current = 1
     this.lastPoint = undefined
     this.link = undefined
+    this.markers = []
     this.hits = []
     this.selectedHit = -1
     this.stack.replaceChildren()
@@ -223,6 +250,7 @@ export class PdfViewer {
       if (paint !== this.paintGeneration) return
       this.highlight()
       this.drawLink()
+      this.drawMarkers(number)
       const annotations = await page.getAnnotations({ intent: 'display' })
       if (paint !== this.paintGeneration || item.layer !== layer) return
       for (const annotation of annotations) {
@@ -331,6 +359,105 @@ export class PdfViewer {
     this.highlight()
     const highlight = this.pages[hit.page - 1].layer?.querySelector('.pdf-hit-active')
     highlight?.scrollIntoView({ block: 'center', inline: 'nearest' })
+  }
+
+  setMarkers(markers: PdfMarker[]) {
+    this.markers = markers
+    this.pages.forEach((page, index) => {
+      page.node.querySelector('.pdf-overlay')?.remove()
+      if (page.rendered) this.drawMarkers(index + 1)
+    })
+  }
+
+  private drawMarkers(number: number) {
+    const page = this.pages[number - 1]
+    if (!page) return
+    page.node.querySelector('.pdf-overlay')?.remove()
+    const matches = this.markers.filter(item => item.from.page === number || item.to?.page === number)
+    if (!matches.length) return
+    const overlay = document.createElement('div')
+    overlay.className = 'pdf-overlay'
+    const px = (value: number) => value * this.scale + 'px'
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('width', '100%')
+    svg.setAttribute('height', '100%')
+    overlay.append(svg)
+    for (const item of matches) {
+      const first = item.from.page === number
+      const position = first ? item.from : item.to!
+      if (item.kind === 'overfull') {
+        const rect = document.createElement('span')
+        rect.className = 'pdf-overfull'
+        rect.title = item.label
+        rect.style.left = px(position.x)
+        rect.style.top = px(Math.max(0, position.y - Math.max(position.height, 8)))
+        rect.style.width = px(Math.max(position.width, 16))
+        rect.style.height = px(Math.max(position.height + 3, 10))
+        overlay.append(rect)
+        continue
+      }
+      const to = first ? item.to : item.from
+      if (!to) continue
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'pdf-float-marker'
+      button.title = item.label
+      button.textContent = to.page === number ? (first ? '↗' : '↙') : (first ? '→ ' : '← ') + to.page
+      const x = Math.min(page.width - 26, Math.max(6, position.x + Math.min(position.width, 90)))
+      const y = Math.max(2, position.y - Math.max(position.height, 12) / 2)
+      button.style.left = px(x)
+      button.style.top = px(y)
+      button.onclick = event => { event.stopPropagation(); this.showLocation(to) }
+      overlay.append(button)
+      if (!first || to.page !== number) continue
+      const tx = Math.min(page.width - 26, Math.max(6, to.x + Math.min(to.width, 90)))
+      const ty = Math.max(2, to.y - Math.max(to.height, 12) / 2)
+      const arrow = document.createElementNS(svg.namespaceURI, 'path')
+      const X = (x + 5) * this.scale, Y = (y + 6) * this.scale
+      const TX = (tx + 7) * this.scale, TY = (ty + 6) * this.scale
+      const bend = Math.max(X, TX) + 32
+      arrow.setAttribute('d', `M${X} ${Y} C${bend} ${Y} ${bend} ${TY} ${TX} ${TY} m6 -4 -6 4 6 4`)
+      arrow.setAttribute('class', 'pdf-float-arrow')
+      svg.append(arrow)
+    }
+    page.node.append(overlay)
+  }
+
+  async thumbnail(location: PdfLocation) {
+    const page = await this.document?.getPage(location.page)
+    if (!page) return undefined
+    const viewport = page.getViewport({ scale: 1 })
+    const cropWidth = Math.min(viewport.width, Math.max(180, location.width + 22))
+    const cropHeight = Math.min(viewport.height, Math.max(105, location.height * 3))
+    const x = Math.min(Math.max(0, location.x - 12), viewport.width - cropWidth)
+    const y = Math.min(Math.max(0, location.y - cropHeight * .74), viewport.height - cropHeight)
+    const scale = Math.min(1.5, 325 / cropWidth)
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.ceil(cropWidth * scale)
+    canvas.height = Math.ceil(cropHeight * scale)
+    const context = canvas.getContext('2d')
+    if (!context) return undefined
+    await page.render({ canvasContext: context, viewport, transform: [scale, 0, 0, scale, -x * scale, -y * scale] }).promise
+    return canvas
+  }
+
+  selection(): [PdfSelectionPoint, PdfSelectionPoint] | undefined {
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return
+    const range = selection.getRangeAt(0)
+    const first = range.startContainer.parentElement?.closest<HTMLElement>('.pdf-page')
+    const last = range.endContainer.parentElement?.closest<HTMLElement>('.pdf-page')
+    if (!first || !last || !this.stack.contains(first) || !this.stack.contains(last)) return
+    const rects = [...range.getClientRects()]
+    const start = rects[0], end = rects.at(-1)
+    if (!start || !end) return
+    const coordinates = (page: HTMLElement, x: number, y: number) => {
+      const number = Number(page.dataset.page), box = page.getBoundingClientRect()
+      const size = this.pages[number - 1]
+      return { page: number, x: (x - box.left) * size.width / box.width, y: (y - box.top) * size.height / box.height }
+    }
+    return [coordinates(first, start.left + 1, start.top + start.height / 2),
+      coordinates(last, end.right - 1, end.top + end.height / 2)]
   }
 
   async bookmarks(): Promise<Bookmark[]> {

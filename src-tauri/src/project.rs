@@ -37,6 +37,16 @@ pub struct Settings {
     pub halt_on_error: bool,
     pub draft: bool,
     pub shell_escape: bool,
+    pub snapshots: bool,
+    pub focus_includes: bool,
+    pub page_target: u32,
+    pub section_word_target: u32,
+    pub bibliography_directory: String,
+    pub lint_chktex: bool,
+    pub lint_language: bool,
+    pub language: String,
+    pub language_tool_directory: String,
+    pub figure_recipes: std::collections::BTreeMap<String, FigureRecipe>,
 }
 
 impl Default for Settings {
@@ -48,8 +58,24 @@ impl Default for Settings {
             halt_on_error: false,
             draft: false,
             shell_escape: false,
+            snapshots: false,
+            focus_includes: false,
+            page_target: 0,
+            section_word_target: 0,
+            bibliography_directory: String::new(),
+            lint_chktex: false,
+            lint_language: false,
+            language: "en-US".into(),
+            language_tool_directory: String::new(),
+            figure_recipes: Default::default(),
         }
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FigureRecipe {
+    pub script: String,
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
