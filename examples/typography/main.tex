@@ -1,0 +1,48 @@
+% The Shape of Type
+% A small study in the rhythm of the printed page.
+
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=0.93in]{geometry}
+\usepackage{amsmath, microtype}
+\usepackage{xcolor, hyperref, booktabs}
+\usepackage[sc]{mathpazo}
+
+\definecolor{pine}{HTML}{185C4A}
+\hypersetup{colorlinks=true, linkcolor=pine, citecolor=pine}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.65em}
+
+\title{\vspace{-2.4em}\large\textcolor{pine}{\textsf{\MakeUppercase{Studies in design}}}
+  \par\vspace{0.52em}\Huge\textbf{The Shape of Type}
+  \par\vspace{0.45em}\large\itshape Notes on rhythm, contrast, and the printed page}
+\author{Mira Ellison}
+\date{}
+
+\begin{document}
+
+\maketitle
+\vspace{-1.6em}
+\noindent\textcolor{pine}{\rule{\linewidth}{0.9pt}}
+
+\begin{abstract}
+  Typography gives language a physical form. This note looks at
+  the relationships between measure, line spacing, and contrast
+  that make a printed page easier to read.
+\end{abstract}
+
+\section{Reading the page}
+\label{sec:reading}
+
+Before a reader follows a sentence, they see a shape. The
+density of a paragraph and the spaces around it set expectations
+about the pace and structure of what follows. A page with good
+rhythm gives the eye a clear path from line to line.
+
+\input{sections/measure}
+\input{sections/contrast}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
