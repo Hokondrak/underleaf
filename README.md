@@ -82,3 +82,8 @@ npm run desktop
 
 Run `npm run build` for the frontend production build and `npm run package`
 for the desktop executable and Debian package in `src-tauri/target/release`.
+
+## Credits
+
+[Hokondrak](https://github.com/Hokondrak) conceived Underleaf and shaped its
+local LaTeX editing and manuscript workflows.
